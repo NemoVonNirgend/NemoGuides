@@ -4,7 +4,7 @@
  * Modes: "plan", "brainstorm", "refine", or "full" (runs entire pipeline).
  */
 
-import { runSidecarGeneration, gatherContext, getChatVar, setChatVar, getToolInjectionConfig } from '../sidecar.js';
+import { captureChatGuard, runSidecarGeneration, gatherContext, getChatVar, setChatVar, getToolInjectionConfig } from '../sidecar.js';
 import { DEFAULT_PROMPTS } from '../prompts.js';
 import { getToolSettings } from '../tool-registry.js';
 
@@ -75,6 +75,7 @@ async function execute({ mode = 'plan', direction, topic, plan } = {}) {
 // ── Individual Modes ──
 
 async function runPlan(direction) {
+    const checkChat = captureChatGuard();
     const settings = getToolSettings(TOOL_NAME);
     const { recentMessages, lastUserMessage } = gatherContext(10);
 
@@ -95,6 +96,7 @@ async function runPlan(direction) {
         + `\n\n[Recent context:\n${recentMessages}]`
         + sceneContext;
 
+    checkChat();
     const result = await runSidecarGeneration({
         prompt,
         preset: settings.preset || undefined,
@@ -102,11 +104,13 @@ async function runPlan(direction) {
         toolParams: { mode: 'plan', direction },
     });
 
+    checkChat();
     await setChatVar('ng_last_plan', result);
     return 'Response plan created. Blueprint is now in your context — use it to structure your response.';
 }
 
 async function runBrainstorm(topic) {
+    const checkChat = captureChatGuard();
     const settings = getToolSettings(TOOL_NAME);
     const { recentMessages } = gatherContext(8);
 
@@ -121,6 +125,7 @@ async function runBrainstorm(topic) {
         + `\n\n[Recent context:\n${recentMessages}]`
         + planContext;
 
+    checkChat();
     const result = await runSidecarGeneration({
         prompt,
         preset: settings.preset || undefined,
@@ -128,11 +133,13 @@ async function runBrainstorm(topic) {
         toolParams: { mode: 'brainstorm', topic },
     });
 
+    checkChat();
     await setChatVar('ng_last_brainstorm', result);
     return 'Brainstorming complete. Creative ideas are now in your context — integrate the best ones.';
 }
 
-async function runRefine(planText) {
+async function runRefine(planText, inject = null) {
+    const checkChat = captureChatGuard();
     const settings = getToolSettings(TOOL_NAME);
     const { recentMessages } = gatherContext(6);
 
@@ -154,13 +161,16 @@ async function runRefine(planText) {
         + brainstormNote
         + `\n\n[Recent context for consistency checking:\n${recentMessages}]`;
 
+    checkChat();
     const result = await runSidecarGeneration({
         prompt,
         preset: settings.preset || undefined,
         toolName: TOOL_NAME,
         toolParams: { mode: 'refine' },
+        inject,
     });
 
+    checkChat();
     await setChatVar('ng_last_plan', result);
     return 'Plan refined and audited for consistency. Refined blueprint is now in your context.';
 }
@@ -168,36 +178,12 @@ async function runRefine(planText) {
 // ── Full Pipeline ──
 
 async function runFullPipeline(direction) {
-    const settings = getToolSettings(TOOL_NAME);
-
-    // Step 1: Plan
-    const planResult = await runPlan(direction);
-    if (planResult.startsWith('Error')) return planResult;
-
-    // Step 2: Brainstorm (informed by the plan)
-    const brainstormResult = await runBrainstorm(direction || 'the current scene');
-    if (brainstormResult.startsWith('Error')) return brainstormResult;
-
-    // Step 3: Refine (synthesizes plan + brainstorm)
-    // runRefine returns a status string, not the plan itself — read the actual plan from the chat var
-    const refineStatus = await runRefine(null); // null = auto-pull from chat var
-    if (refineStatus.startsWith('Error')) return refineStatus;
-
-    const refinedPlan = await getChatVar('ng_last_plan');
-
-    // Inject the final refined plan if injection is configured
-    const injectConfig = getToolInjectionConfig(TOOL_NAME);
-    if (injectConfig && refinedPlan) {
-        const { getContext } = await import('../../../extensions.js');
-        const context = getContext();
-        try {
-            const injectScript = `/inject id=${injectConfig.id} position=${injectConfig.position} depth=${injectConfig.depth} role=${injectConfig.role} ephemeral=${injectConfig.ephemeral} scan=${injectConfig.scan} ${JSON.stringify(refinedPlan)}`;
-            await context.executeSlashCommandsWithOptions(injectScript, {
-                showOutput: false,
-                handleExecutionErrors: true,
-            });
-        } catch { /* best effort */ }
-    }
-
-    return 'Full pipeline complete (Plan → Brainstorm → Refine). The refined blueprint, creative sparks, and final plan are all in your context. Write your response using them.';
+    const checkChat = captureChatGuard();
+    await runPlan(direction);
+    checkChat();
+    await runBrainstorm(direction || 'the current scene');
+    checkChat();
+    await runRefine(null, getToolInjectionConfig(TOOL_NAME));
+    checkChat();
+    return 'Full pipeline complete. Use the refined plan in your context to write your response.';
 }

@@ -27,6 +27,16 @@ const LOG_PREFIX = '[NemosGuides]';
  */
 let presetLock = Promise.resolve();
 
+export function captureChatGuard() {
+    const { chatId, characterId, groupId } = getContext();
+    return () => {
+        const current = getContext();
+        if (current.chatId !== chatId || current.characterId !== characterId || current.groupId !== groupId) {
+            throw new Error('Guides stopped because the active chat changed.');
+        }
+    };
+}
+
 /**
  * Run a sidecar LLM generation using STScript.
  * @param {object} options
@@ -53,6 +63,7 @@ export async function runSidecarGeneration({ prompt, preset, toolName, toolParam
         throw new Error(`${LOG_PREFIX} SillyTavern context not available for generation.`);
     }
 
+    const checkChat = captureChatGuard();
     // Notify activity feed that tool is starting
     let feedItemId = null;
     if (toolName) {
@@ -75,29 +86,27 @@ export async function runSidecarGeneration({ prompt, preset, toolName, toolParam
 
     console.log(`${LOG_PREFIX} Running sidecar generation${preset ? ` with preset "${preset}"` : ''}`);
 
-    // If a preset switch is needed, serialize via presetLock to prevent concurrent
-    // calls from clobbering each other's preset save/restore cycle.
+    // Even jobs without a preset must wait for a temporary preset to be restored.
     const runGeneration = async () => {
-        // If a preset is configured, save the current preset name so we can restore it after generation.
-        // This prevents conflicts with TunnelVision or other extensions that also switch presets.
-        let savedPreset = null;
-        if (preset) {
-            try {
-                const presetResult = await context.executeSlashCommandsWithOptions('/preset', {
-                    showOutput: false,
-                    handleExecutionErrors: true,
-                });
-                savedPreset = presetResult?.pipe?.trim() || null;
-            } catch { /* best effort — if we can't read it, we skip restore */ }
-
-            // Switch to tool-specific preset
-            await context.executeSlashCommandsWithOptions(`/preset "${preset}"`, {
-                showOutput: false,
-                handleExecutionErrors: true,
-            });
-        }
-
+        let savedPreset;
+        let selected;
+        const readPreset = async () => {
+            const result = await context.executeSlashCommandsWithOptions('/preset', { showOutput: false });
+            if (result?.isError || !result?.pipe?.trim()) throw new Error('Cannot read current preset.');
+            return result.pipe.trim();
+        };
         try {
+            checkChat();
+            if (preset) {
+                savedPreset = await readPreset();
+                checkChat();
+                const change = await context.executeSlashCommandsWithOptions('/preset ' + JSON.stringify(preset), { showOutput: false });
+                selected = change?.pipe?.trim();
+                if (change?.isError || selected?.toLowerCase() !== preset.trim().toLowerCase()) {
+                    throw new Error('Could not select the requested Guides preset.');
+                }
+                checkChat();
+            }
             const result = await context.executeSlashCommandsWithOptions(genScript, {
                 showOutput: false,
                 handleExecutionErrors: true,
@@ -109,38 +118,22 @@ export async function runSidecarGeneration({ prompt, preset, toolName, toolParam
 
             const output = result?.pipe || '';
 
-            if (!output.trim()) {
-                console.warn(`${LOG_PREFIX} Sidecar generation returned empty result.`);
-                if (feedItemId !== null) {
-                    notifyToolComplete(feedItemId, true, 'Empty result');
-                }
-                return '(No content generated)';
-            }
+            checkChat();
+            if (!output.trim()) throw new Error('Guides received an empty response.');
 
             console.log(`${LOG_PREFIX} Sidecar generation complete (${output.length} chars)`);
 
-            // Post-generation actions: inject and/or store result
-            await postProcess(context, output, { inject, storeAs, toolName });
-
-            // Always inject the full result ephemerally so the AI sees it for its response,
-            // even if the tool returns only a brief summary to keep chat clean.
-            const ephemeralId = `ng_ephemeral_${toolName || 'sidecar'}`;
-            try {
-                await context.executeSlashCommandsWithOptions(
-                    `/inject id=${ephemeralId} position=chat depth=1 role=system ephemeral=true scan=false ${JSON.stringify(`[NG Tool Result — ${toolName || 'sidecar'}]\n${output}`)}`,
-                    { showOutput: false, handleExecutionErrors: true },
-                );
-                console.log(`${LOG_PREFIX} Injected result ephemerally as "${ephemeralId}"`);
-            } catch (err) {
-                console.warn(`${LOG_PREFIX} Could not inject ephemeral result:`, err);
-            }
+            const injection = inject || { id: `ng_ephemeral_${toolName || 'sidecar'}` };
+            const content = inject ? output : `[NG Tool Result — ${toolName || 'sidecar'}]\n${output}`;
+            await postProcess(context, output, { inject: injection, storeAs, toolName }, checkChat, content);
+            checkChat();
 
             // Build storage info for the activity feed details
             const storedIn = [];
             if (extraStorageInfo) storedIn.push(...extraStorageInfo);
             if (storeAs) storedIn.push(`Chat variable: ${storeAs}`);
             if (inject?.id) storedIn.push(`Injection: ${inject.id} (${inject.position || 'chat'}, depth ${inject.depth ?? 1})`);
-            storedIn.push(`Ephemeral injection: ng_ephemeral_${toolName || 'sidecar'}`);
+            if (!inject) storedIn.push(`Ephemeral injection: ng_ephemeral_${toolName || 'sidecar'}`);
 
             if (feedItemId !== null) {
                 notifyToolComplete(feedItemId, true, `${output.length} chars generated`, {
@@ -160,75 +153,36 @@ export async function runSidecarGeneration({ prompt, preset, toolName, toolParam
                 });
             }
 
-            return `Error during generation: ${error.message}`;
+            throw error;
         } finally {
-            // Restore the original preset if we switched away from it.
-            // This prevents conflicts with TunnelVision or other extensions.
-            if (savedPreset && preset) {
-                try {
-                    await context.executeSlashCommandsWithOptions(`/preset "${savedPreset}"`, {
-                        showOutput: false,
-                        handleExecutionErrors: true,
-                    });
-                    console.log(`${LOG_PREFIX} Restored preset to "${savedPreset}"`);
-                } catch {
-                    console.warn(`${LOG_PREFIX} Could not restore preset "${savedPreset}"`);
+            if (selected && selected !== savedPreset && getContext().mainApi === context.mainApi) {
+                // Preserve a newer choice made by the user or another extension.
+                if (await readPreset() === selected) {
+                    const restored = await context.executeSlashCommandsWithOptions('/preset ' + JSON.stringify(savedPreset), { showOutput: false });
+                    if (restored?.isError || restored?.pipe?.trim() !== savedPreset) throw new Error('Could not restore the original Guides preset.');
                 }
             }
         }
     };
 
-    if (preset) {
-        // Serialize preset-switching generations to avoid race conditions
-        const result = presetLock.then(runGeneration);
-        presetLock = result.then(() => {}, () => {});
-        return result;
-    }
-
-    return runGeneration();
+    const result = presetLock.then(runGeneration);
+    presetLock = result.catch(() => {});
+    const output = await result;
+    checkChat();
+    return output;
 }
 
-/**
- * Post-process a sidecar result: inject into context and/or store as variable.
- * @param {object} context - SillyTavern context
- * @param {string} output - Generated text
- * @param {object} options
- */
-async function postProcess(context, output, { inject, storeAs, toolName }) {
-    // Inject the result into the chat context if configured
-    if (inject) {
-        const id = inject.id || `ng_${toolName || 'sidecar'}`;
-        const position = inject.position || 'chat';
-        const depth = inject.depth ?? 1;
-        const role = inject.role || 'system';
-        const ephemeral = inject.ephemeral !== false; // default true
-        const scan = inject.scan || false;
-
-        const injectScript = `/inject id=${id} position=${position} depth=${depth} role=${role} ephemeral=${ephemeral} scan=${scan} ${JSON.stringify(output)}`;
-
-        try {
-            await context.executeSlashCommandsWithOptions(injectScript, {
-                showOutput: false,
-                handleExecutionErrors: true,
-            });
-            console.log(`${LOG_PREFIX} Injected result as "${id}" at ${position} depth=${depth}`);
-        } catch (error) {
-            console.error(`${LOG_PREFIX} Failed to inject result:`, error);
-        }
-    }
-
-    // Store the result in a chat variable if configured
-    if (storeAs) {
-        const storeScript = `/setvar key=${storeAs} ${JSON.stringify(output)}`;
-        try {
-            await context.executeSlashCommandsWithOptions(storeScript, {
-                showOutput: false,
-                handleExecutionErrors: true,
-            });
-            console.log(`${LOG_PREFIX} Stored result in variable "${storeAs}"`);
-        } catch (error) {
-            console.error(`${LOG_PREFIX} Failed to store result:`, error);
-        }
+async function postProcess(context, output, { inject, storeAs, toolName }, checkChat, content) {
+    const id = inject.id || `ng_${toolName || 'sidecar'}`;
+    const { position = 'chat', depth = 1, role = 'system', ephemeral = true, scan = false } = inject;
+    const commands = [
+        `/inject id=${id} position=${position} depth=${depth} role=${role} ephemeral=${ephemeral} scan=${scan} ${JSON.stringify(content)}`,
+    ];
+    if (storeAs) commands.push(`/setvar key=${storeAs} ${JSON.stringify(output)}`);
+    for (const command of commands) {
+        checkChat();
+        const result = await context.executeSlashCommandsWithOptions(command, { showOutput: false, handleExecutionErrors: true });
+        if (result?.isError) throw new Error(result.errorMessage || 'Guides could not store the generated result.');
     }
 }
 

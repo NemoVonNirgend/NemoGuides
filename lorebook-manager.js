@@ -213,15 +213,17 @@ export async function updateTracker(trackerType, content) {
         return false;
     }
 
-    const bookReady = await ensureBookExists();
-    if (!bookReady) return false;
-
-    const bookName = getBookName();
-    const tracker = TRACKERS[trackerType];
     const chatId = getCurrentChatId();
+    const bookName = getBookName();
+    const stillCurrent = () => chatId === getCurrentChatId() && bookName === getBookName();
+    const bookReady = await ensureBookExists();
+    if (!bookReady || !stillCurrent()) return false;
+
+    const tracker = TRACKERS[trackerType];
     const stampedContent = `${buildMetadata(chatId)}\n${content}`;
 
     let uid = await findTrackerEntry(trackerType);
+    if (!stillCurrent()) return false;
 
     if (!uid) {
         uid = await runScript(`/createentry file=${JSON.stringify(bookName)} key=${JSON.stringify(tracker.key)} ${JSON.stringify(stampedContent)}`);

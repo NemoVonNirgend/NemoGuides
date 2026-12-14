@@ -11,7 +11,7 @@
  */
 
 import { getContext } from '../../../../extensions.js';
-import { runSidecarGeneration, gatherContext } from '../sidecar.js';
+import { captureChatGuard, runSidecarGeneration, gatherContext } from '../sidecar.js';
 import { DEFAULT_PROMPTS } from '../prompts.js';
 import { getToolSettings } from '../tool-registry.js';
 import { updateTracker, getTrackerContent } from '../lorebook-manager.js';
@@ -74,6 +74,7 @@ function getCharacterCardData() {
 }
 
 async function execute({ focus, refresh } = {}) {
+    const checkChat = captureChatGuard();
     const settings = getToolSettings(TOOL_NAME);
 
     // Check if rules already exist for this chat (skip if not refreshing)
@@ -121,6 +122,7 @@ async function execute({ focus, refresh } = {}) {
         .replace('{{CHAR_NAME}}', charName)
         .replace('{{USER_NAME}}', userName);
 
+    checkChat();
     const result = await runSidecarGeneration({
         prompt,
         preset: settings.preset || undefined,
@@ -136,10 +138,11 @@ async function execute({ focus, refresh } = {}) {
         console.log('[NemosGuides] Saved narrator personality to separate tracker.');
     }
 
+    checkChat();
     // Store full rules as persistent lorebook entry
     const success = await updateTracker('rules', result);
     if (!success) {
-        console.warn('[NemosGuides] Could not write rules to lorebook tracker.');
+        throw new Error('Could not save story rules to the lorebook.');
     }
 
     // Return brief summary — full rules are in lorebook + ephemeral injection

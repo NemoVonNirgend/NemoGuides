@@ -9,7 +9,7 @@
  * always in context.
  */
 
-import { runSidecarGeneration, gatherContext, setChatVar, getToolInjectionConfig } from '../sidecar.js';
+import { captureChatGuard, runSidecarGeneration, gatherContext, setChatVar, getToolInjectionConfig } from '../sidecar.js';
 import { DEFAULT_PROMPTS } from '../prompts.js';
 import { getToolSettings } from '../tool-registry.js';
 import { updateTracker, getTrackerContent } from '../lorebook-manager.js';
@@ -66,6 +66,7 @@ You can request multiple aspects at once (e.g. ["thinking", "positions"]).`,
 }
 
 async function execute({ aspects = ['all'], focus } = {}) {
+    const checkChat = captureChatGuard();
     const settings = getToolSettings(TOOL_NAME);
 
     // Resolve "all" to all aspects
@@ -115,6 +116,7 @@ async function execute({ aspects = ['all'], focus } = {}) {
         }
     }
 
+    checkChat();
     const result = await runSidecarGeneration({
         prompt: combinedPrompt,
         preset: settings.preset || undefined,
@@ -125,6 +127,7 @@ async function execute({ aspects = ['all'], focus } = {}) {
     });
 
     // Post-generation: persist results
+    checkChat();
     await persistResults(requestedAspects, result);
 
     // Return brief summary — full result is already injected ephemerally + saved to lorebook
